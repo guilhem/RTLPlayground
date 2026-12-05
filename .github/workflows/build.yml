@@ -60,7 +60,7 @@ jobs:
       - name: Build firmware for all machines
         if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/all-firmware-artifacts-parallel-test' && !github.event.deleted
         working-directory: branch
-        run: make -j"$(nproc)" firmware_all CI=1 OUTPUT_DIR=firmware-artifacts
+        run: make -j"$(nproc)" firmware_all CI=1 OUTPUT_DIR=firmware-artifacts MACHINE_DEFS=FOXNEO_FNS_1200
 
       - name: Upload firmware archive
         if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/all-firmware-artifacts-parallel-test' && !github.event.deleted
