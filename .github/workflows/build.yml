@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: main
-          ref: main
+          ref: a5582009d6b67bd580e318018d2172247fc2e8d1
 
       - name: Install dependencies
         run: |
@@ -55,7 +55,7 @@ jobs:
           bash branch/tools/bank_occupancy.sh KP_9000_6XHML_X2 /tmp/main /tmp/branch >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build firmware for all machines
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/codex/all-firmware-artifacts-parallel-test'
         shell: bash
         working-directory: branch
         run: |
@@ -80,7 +80,7 @@ jobs:
           echo "Built ${#images[@]} firmware images in $SECONDS seconds."
 
       - name: Upload firmware archive
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/codex/all-firmware-artifacts-parallel-test'
         uses: actions/upload-artifact@v7
         with:
           name: rtlplayground-firmware-${{ github.sha }}
