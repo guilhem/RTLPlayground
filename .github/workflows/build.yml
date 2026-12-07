@@ -1,90 +1,178 @@
-name: Build firmware
-
-on:
-  push:
-    branches: ['**']
-  pull_request:
-
+name: Benchmark firmware compilation cache (fork only)
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
     container:
       image: debian:trixie
-
     steps:
-      - name: Install dependencies
-        run: |
-          apt update
-          apt install make gcc g++ git ccache pkg-config bison flex libboost-dev patch bzip2 curl ca-certificates xxd jq python-is-python3 libjson-c-dev zlib1g-dev -y
-          git config --global --add safe.directory "$GITHUB_WORKSPACE/branch"
-          git config --global --add safe.directory "$GITHUB_WORKSPACE/main"
+    - name: Install dependencies
+      run: |
+        apt update
+        apt install make gcc g++ git ccache pkg-config bison flex libboost-dev patch bzip2 curl ca-certificates xxd jq python-is-python3 libjson-c-dev zlib1g-dev -y
+        git config --global --add safe.directory "$GITHUB_WORKSPACE/branch"
+        git config --global --add safe.directory "$GITHUB_WORKSPACE/main"
+    - uses: actions/checkout@v6
+      with:
+        path: branch
+        fetch-depth: 2
+    - uses: actions/checkout@v6
+      with:
+        path: main
+        ref: ${{ github.sha }}
+    - name: Cache the patched SDCC
+      uses: actions/cache@v4
+      with:
+        path: branch/toolchain
+        key: sdcc-${{ hashFiles('branch/sdcc/*') }}
+    - name: Run the host-side unit tests
+      run: cd branch && make -C test
+    - name: Check that every machine definition can be compiled without warnings
+      run: cd branch && make machine_check CI=1
+    - name: Make project (4x2/RTL8372)
+      run: mkdir -p /tmp/branch /tmp/main && cd branch && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" && cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem
+        output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/branch/
+    - name: Make project (8x1/RTL8373)
+      run: cd branch && make CI=1 MACHINE="KEEPLINK_KP_9000_9XHML_X_V3_1"
+    - name: Make project with the health instrumentation
+      run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" HEALTH=1
+    - name: Make project with the debug output
+      run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" DEBUG=1
+    - name: Make main
+      run: |
+        ln -s ../branch/toolchain main/toolchain
+        PATH="$(echo "$PWD"/branch/toolchain/sdcc-*/bin):$PATH"
+        cd main && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" && cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/main/
+    - name: Calculate bank growth
+      run: |
+        bash branch/tools/bank_occupancy.sh KP_9000_6XHML_X2 /tmp/main /tmp/branch >> "$GITHUB_STEP_SUMMARY"
+    - name: Cache firmware compilations
+      if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/ccache-single-source-test' && !github.event.deleted
+      uses: actions/cache@v4
+      with:
+        path: .ccache
+        key: firmware-ccache-${{ hashFiles('branch/sdcc/*') }}-${{ github.sha }}
+        restore-keys: firmware-ccache-${{ hashFiles('branch/sdcc/*') }}-
+    - shell: bash
+      working-directory: branch
+      if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/ccache-single-source-test' && !github.event.deleted
+      name: Prepare a clean timed build
+      run: |
+        set -euo pipefail
+        # Remove only build products from the earlier CI smoke tests so both measured builds start fresh.
+        rm -rf -- output tools/output firmware-artifacts benchmark-reference
+        rm -f -- version.h html_data.c html_data.h
+        test -z "$(git status --porcelain --untracked-files=no)"
+        if grep -Fq '"DHCP router: "' dhcp.c; then
+          test "$(git diff --name-only HEAD^ HEAD)" = 'dhcp.c'
+          phase=warm
+        else
+          grep -Fq '"DHCP gateway "' dhcp.c
+          phase=prime
+        fi
+        echo "BENCH_PHASE=$phase" >> "$GITHUB_ENV"
+        printf 'Phase=%s SHA=%s parent=%s\n' "$phase" "$(git rev-parse HEAD)" "$(git rev-parse HEAD^)" | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Build firmware for all machines
+      if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/ccache-single-source-test' && !github.event.deleted
+      working-directory: branch
+      env:
+        CCACHE_COMPILERCHECK: content
+        CCACHE_DEPEND: 'true'
+        CCACHE_MAXSIZE: 128M
+      run: |
+        set -euo pipefail
+        export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+        ccache --version
+        ccache --zero-stats
+        ccache --show-stats
+        export CCACHE_STATSLOG="$RUNNER_TEMP/ccache-stats.log"
+        start=$(date +%s%N)
+        set +e
+        (set -e
+        export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+        # A new header can shadow an earlier include with the same name.
+        CCACHE_NAMESPACE="$(git ls-files -z -- '*.h' | git hash-object --stdin)"
+        export CCACHE_NAMESPACE
+        ccache --zero-stats
+        make -j"$(nproc)" firmware_all CI=1 CCACHE=ccache OUTPUT_DIR=firmware-artifacts
+        ccache --show-stats
 
-      - uses: actions/checkout@v6
-        with:
-          path: branch
-
-      - uses: actions/checkout@v6
-        with:
-          path: main
-          ref: main
-
-      - name: Cache the patched SDCC
-        uses: actions/cache@v4
-        with:
-          path: branch/toolchain
-          key: sdcc-${{ hashFiles('branch/sdcc/*') }}
-      - name: Run the host-side unit tests
-        run: cd branch && make -C test
-      - name: Check that every machine definition can be compiled without warnings
-        run: cd branch && make machine_check CI=1
-      - name: Make project (4x2/RTL8372)
-        run: mkdir -p /tmp/branch /tmp/main && cd branch && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" && cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/branch/
-      - name: Make project (8x1/RTL8373)
-        run: cd branch && make CI=1 MACHINE="KEEPLINK_KP_9000_9XHML_X_V3_1"
-      - name: Make project with the health instrumentation
-        run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" HEALTH=1
-      - name: Make project with the debug output
-        run: cd branch && make clean && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" DEBUG=1
-      - name: Make main
-        run: |
-          ln -s ../branch/toolchain main/toolchain
-          PATH="$(echo "$PWD"/branch/toolchain/sdcc-*/bin):$PATH"
-          cd main && make CI=1 MACHINE="KEEPLINK_KP_9000_6XHML_X2_V1_1" && cp -r output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.map output/KEEPLINK_KP_9000_6XHML_X2_V1_1/rtlplayground.mem output/KEEPLINK_KP_9000_6XHML_X2_V1_1/html_min /tmp/main/
-      - name: Calculate bank growth
-        run: |
-          bash branch/tools/bank_occupancy.sh KP_9000_6XHML_X2 /tmp/main /tmp/branch >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Cache firmware compilations
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/main' && !github.event.deleted
-        uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: firmware-ccache-${{ hashFiles('branch/sdcc/*') }}-${{ github.sha }}
-          restore-keys: firmware-ccache-${{ hashFiles('branch/sdcc/*') }}-
-
-      - name: Build firmware for all machines
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/main' && !github.event.deleted
-        working-directory: branch
-        env:
-          CCACHE_COMPILERCHECK: content
-          CCACHE_DEPEND: 'true'
-          CCACHE_MAXSIZE: 128M
-        run: |
-          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
-          # A new header can shadow an earlier include with the same name.
-          CCACHE_NAMESPACE="$(git ls-files -z -- '*.h' | git hash-object --stdin)"
-          export CCACHE_NAMESPACE
-          ccache --zero-stats
-          make -j"$(nproc)" firmware_all CI=1 CCACHE=ccache OUTPUT_DIR=firmware-artifacts
-          ccache --show-stats
-
-      - name: Upload firmware archive
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/main' && !github.event.deleted
-        uses: actions/upload-artifact@v7
-        with:
-          name: rtlplayground-firmware-${{ github.sha }}
-          path: branch/firmware-artifacts/*.bin
-          if-no-files-found: error
+        ) > "$RUNNER_TEMP/firmware-cached.log" 2>&1
+        rc=$?
+        set -e
+        if (( rc )); then tail -n 120 "$RUNNER_TEMP/firmware-cached.log"; exit "$rc"; fi
+        elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+        printf 'Cached (%s) elapsed_ms=%d\n' "$BENCH_PHASE" "$elapsed" | tee -a "$GITHUB_STEP_SUMMARY"
+        ccache --show-stats -v | tee -a "$GITHUB_STEP_SUMMARY"
+        ccache --print-stats > "$RUNNER_TEMP/ccache.stats"
+        cat "$RUNNER_TEMP/ccache.stats"
+        if [ "$BENCH_PHASE" = warm ]; then
+          awk '$1 == "direct_cache_hit" { hits = $2 } $1 == "cache_miss" { misses = $2 } END { exit !(hits > 0 && misses > 0) }' "$RUNNER_TEMP/ccache.stats"
+        else
+          awk '$1 == "cache_miss" { misses = $2 } END { exit !(misses > 0) }' "$RUNNER_TEMP/ccache.stats"
+        fi
+        grep -A 9 'dhcp\.c' "$CCACHE_STATSLOG" || true
+        sha256sum output/.firmware-all/*/dhcp.rel | tee -a "$GITHUB_STEP_SUMMARY"
+        test -z "$(find output -name '*.rst' -print -quit)"
+      shell: bash
+    - shell: bash
+      working-directory: branch
+      if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/ccache-single-source-test' && !github.event.deleted
+      name: Verify complete firmware set and DHCP source change
+      run: |
+        set -euo pipefail
+        python3 - <<'PYTHON'
+        import hashlib, json, os, pathlib, subprocess
+        root = pathlib.Path('firmware-artifacts')
+        machines = [m['machine'] for m in json.loads(pathlib.Path('machine/machines.json').read_text())]
+        sha = subprocess.check_output(['git', 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
+        expected = {f'rtlplayground-{sha}-{m}.bin' for m in machines}
+        actual = {p.name for p in root.glob('*.bin')}
+        assert len(expected) == 80 and actual == expected, (len(expected), len(actual), expected ^ actual)
+        new = b'DHCP router: '
+        old = b'DHCP gateway '
+        marker, absent = (new, old) if os.environ['BENCH_PHASE'] == 'warm' else (old, new)
+        manifest = []
+        for filename in sorted(expected):
+            image = (root / filename).read_bytes()
+            assert len(image) == 524288 and marker in image and absent not in image, filename
+            manifest.append(f'{hashlib.sha256(image).hexdigest()}  {filename}\n')
+        pathlib.Path(os.environ['RUNNER_TEMP'], 'firmware.sha256').write_text(''.join(manifest))
+        print(f'Verified registry, size and edited DHCP string in {len(manifest)} firmware images.')
+        PYTHON
+    - shell: bash
+      working-directory: branch
+      if: env.BENCH_PHASE == 'warm'
+      name: Compare to clean uncached reference firmware
+      run: |
+        set -euo pipefail
+        rm -rf -- output tools/output
+        rm -f -- version.h html_data.c html_data.h
+        start=$(date +%s%N)
+        make -j"$(nproc)" firmware_all CI=1 OUTPUT_DIR=benchmark-reference CCACHE= FIRMWARE_LINK_FLAGS= > "$RUNNER_TEMP/firmware-reference.log" 2>&1 || { tail -n 120 "$RUNNER_TEMP/firmware-reference.log"; exit 1; }
+        elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+        printf 'Reference (no ccache, default listings) elapsed_ms=%d\n' "$elapsed" | tee -a "$GITHUB_STEP_SUMMARY"
+        test -n "$(find output -name '*.rst' -print -quit)"
+        if grep -E 'ccache [^ ]*sdcc .* -c ' "$RUNNER_TEMP/firmware-reference.log"; then exit 1; fi
+        revision=$(git rev-parse --short=12 HEAD)
+        machines=$(jq length machine/machines.json)
+        test "$(find benchmark-reference -name '*.bin' | wc -l)" -eq "$machines"
+        (cd benchmark-reference && sha256sum --check --strict "$RUNNER_TEMP/firmware.sha256")
+        for image in firmware-artifacts/*.bin; do cmp "$image" "benchmark-reference/${image##*/}"; done
+        for label in cached reference; do
+          count=$(grep -c '^Checksum OK$' "$RUNNER_TEMP/firmware-$label.log")
+          test "$count" -eq "$machines"
+        done
+        printf 'All %s images byte-identical to clean build at %s. All SHA-256 digests and both sets of CRC checks passed.\n' "$machines" "$revision" | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Upload firmware archive
+      if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/ccache-single-source-test' && !github.event.deleted
+      uses: actions/upload-artifact@v7
+      with:
+        name: rtlplayground-firmware-${{ github.sha }}
+        path: branch/firmware-artifacts/*.bin
+        if-no-files-found: error
+'on':
+  push:
+    branches:
+    - codex/ccache-single-source-test
