@@ -25,11 +25,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: branch
+          fetch-depth: 0
 
       - uses: actions/checkout@v6
         with:
           path: main
-          ref: main
+          ref: a05f465fde67c0cec6f8be410a687c5552b9241e
 
       - name: Cache the patched SDCC
         uses: actions/cache@v4
@@ -57,13 +58,64 @@ jobs:
         run: |
           bash branch/tools/bank_occupancy.sh KP_9000_6XHML_X2 /tmp/main /tmp/branch >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Compare three firmware images before and after sharing objects
+        if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/chipset-firmware-benchmark' && !github.event.deleted
+        shell: bash
+        working-directory: branch
+        run: |
+          reference=87c9acbb7a26c70d59aca20ad0e07ff442fba0aa
+          revision=${reference:0:12}
+          build_epoch=$(git show -s --format=%ct "$reference")
+          profiles=(
+            KEEPLINK_KP_9000_6XHML_X2_V1_1
+            XIKESTOR_SKS3200_4E2X
+            KEEPLINK_KP_9000_9XHML_X_V3_1
+          )
+          toolchain="$(pwd)/toolchain"
+          comparison=$(mktemp -d "$RUNNER_TEMP/firmware-compare.XXXXXX")
+          cleanup() {
+            git worktree remove --force "$comparison/before" 2>/dev/null || true
+            git worktree remove --force "$comparison/after" 2>/dev/null || true
+            rm -rf -- "$comparison"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$comparison/before" "$reference"
+          git worktree add --detach "$comparison/after" HEAD
+          printf '| Build | Seconds | C compilations |\n| --- | ---: | ---: |\n' >> "$GITHUB_STEP_SUMMARY"
+          for variant in before after; do
+            ln -s "$toolchain" "$comparison/$variant/toolchain"
+            start=$SECONDS
+            if ! make -C "$comparison/$variant" -j"$(nproc)" firmware_all CI=1 \
+              OUTPUT_DIR=firmware-artifacts MACHINE_DEFS="${profiles[*]}" \
+              GIT_VERSION="$revision" SOURCE_DATE_EPOCH="$build_epoch" > "$comparison/$variant.log" 2>&1; then
+              tail -n 120 "$comparison/$variant.log"
+              exit 1
+            fi
+            elapsed=$((SECONDS - start))
+            compiles=$(awk '/\/bin\/sdcc -MMD / { ++count } END { print count+0 }' "$comparison/$variant.log")
+            printf '| %s | %s | %s |\n' "$variant" "$elapsed" "$compiles" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          for machine in "${profiles[@]}"; do
+            image="firmware-artifacts/rtlplayground-$revision-$machine.bin"
+            cmp "$comparison/before/$image" "$comparison/after/$image"
+            for variant in before after; do
+              report="$comparison/$variant/output/$machine"
+              sed -nE 's/^(HOME|CSEG|BANK[1-4]|XSEG)[^=]*=[[:space:]]*([0-9]+)\. bytes.*/\1 \2/p' \
+                "$report/rtlplayground.map" > "$comparison/$variant.banks"
+              grep -i 'stack starts at' "$report/rtlplayground.mem" >> "$comparison/$variant.banks"
+              test "$(wc -l < "$comparison/$variant.banks")" -gt 1
+            done
+            cmp "$comparison/before.banks" "$comparison/after.banks"
+            printf '%s: identical firmware and bank usage\n' "$machine" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
       - name: Build firmware for all machines
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/main' && !github.event.deleted
+        if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/chipset-firmware-benchmark' && !github.event.deleted
         working-directory: branch
         run: make -j"$(nproc)" firmware_all CI=1 OUTPUT_DIR=firmware-artifacts
 
       - name: Upload firmware archive
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/main' && !github.event.deleted
+        if: github.event_name == 'push' && github.event.ref == 'refs/heads/codex/chipset-firmware-benchmark' && !github.event.deleted
         uses: actions/upload-artifact@v7
         with:
           name: rtlplayground-firmware-${{ github.sha }}
