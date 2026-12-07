@@ -326,7 +326,7 @@ void parse_dhcp(void)
 		write_char('\n');
 		print_string("DHCP netmask "); dhcp_print_ip(dhcp_state.subnet);
 		write_char('\n');
-		print_string("DHCP gateway "); dhcp_print_ip(dhcp_state.router);
+		print_string("DHCP router: "); dhcp_print_ip(dhcp_state.router);
 		write_char('\n');
 		print_string("DHCP lease-time ");
 		print_long(dhcp_state.lease);
